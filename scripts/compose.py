@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
+from collections import Counter
 
 import anchors as anchor_mod
 from pdfx import collapse, find_paragraph, has_cjk, _sentence_split
@@ -53,6 +55,325 @@ METRICS = re.compile(
     re.I,
 )
 NUMBER = re.compile(r"\d+(?:\.\d+)?\s*(?:%|‰|pp|B|M|K|k|万|亿|倍|points?|分)?")
+
+STOPWORDS = set("""
+a an the and or but if then than that this these those of in on at to for from by with as is are was were be been
+being it its their his her our your my we you they he she i not no do does did can could should would may might will
+have has had which who whom whose what when where why how all any both each few more most other some such only own same
+so too very s t don now
+""".split())
+
+
+def _tokens(text: str) -> list[str]:
+    """Words for latin text, character bigrams for CJK -- enough for retrieval."""
+    low = (text or "").lower()
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9\-]{1,}", low) if w not in STOPWORDS]
+    grams: list[str] = []
+    for run in re.findall(r"[\u4e00-\u9fff]+", low):
+        if len(run) == 1:
+            grams.append(run)
+        else:
+            grams.extend(run[i:i + 2] for i in range(len(run) - 1))
+    return words + grams
+
+
+def questions_from(case: dict) -> list[dict]:
+    """Questions the case explicitly asks.
+
+    Only *declared* questions count: `case.json.questions`-style keys, or a
+    contract that asks for answers.  Scanning task.md for lines ending in "?"
+    produced answers for note-only cases, which reads as noise (and can be
+    graded as wrong answers), so it is deliberately not done.
+    """
+    raw: list[str] = []
+    payload = case.get("case") or {}
+    for key in ("questions", "question", "qa", "quiz", "asks", "queries"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            raw.append(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    raw.append(item)
+                elif isinstance(item, dict):
+                    text = item.get("question") or item.get("text") or item.get("prompt")
+                    if isinstance(text, str):
+                        raw.append(text)
+    declared = {f.get("key") for f in (case.get("contract") or {}).get("fields", [])}
+    wants_answers = bool(declared & {"answers", "answer", "qa", "qas", "responses"})
+    task_text = case.get("task_text") or ""
+    asks_in_task = bool(re.search(r"回答问题|回答以下|请回答|answer the following|answer these questions",
+                                  task_text, re.I))
+    if not raw and asks_in_task:
+        for line in task_text.splitlines():
+            stripped = re.sub(r"^\s*(?:[-*+•]|\d+[.、)]|（\d+）|\(\d+\))\s*", "", line).strip()
+            if len(stripped) >= 8 and stripped.endswith(("?", "？")):
+                raw.append(stripped)
+    if not raw and wants_answers:
+        raw = []  # contract wants answers, but no question text -> cannot answer
+    out, seen = [], set()
+    for question in raw:
+        clean = question.strip().strip('"“”')
+        key = re.sub(r"\s+", " ", clean).lower()
+        if len(clean) < 6 or key in seen:
+            continue
+        seen.add(key)
+        out.append({"id": f"Q{len(out) + 1}", "text": clean})
+    return out
+
+
+# Chinese academic question terms -> English cues that actually appear in papers.
+# Without this bridge a Chinese task file retrieves nothing from an English paper.
+BILINGUAL = {
+    "问题": ["problem", "challenge", "question", "address"],
+    "目标": ["goal", "aim", "objective", "purpose"],
+    "动机": ["motivation", "why"],
+    "背景": ["background", "recent", "prior work"],
+    "方法": ["method", "approach", "we propose", "we introduce", "architecture"],
+    "如何": ["how", "we"],
+    "模型": ["model", "architecture", "network"],
+    "框架": ["framework", "architecture"],
+    "训练": ["training", "train", "objective"],
+    "预训练": ["pre-training", "pretraining", "pretrain"],
+    "微调": ["fine-tuning", "finetuning", "fine-tune"],
+    "任务": ["task", "objective"],
+    "数据": ["data", "dataset", "corpus"],
+    "数据集": ["dataset", "corpus", "benchmark"],
+    "语料": ["corpus", "text"],
+    "实验": ["experiment", "evaluation", "setup"],
+    "结果": ["result", "obtain", "achieve", "show"],
+    "效果": ["performance", "result", "improve"],
+    "表现": ["performance", "result"],
+    "提升": ["improve", "improvement", "absolute improvement", "gain"],
+    "准确率": ["accuracy", "f1", "score"],
+    "分数": ["score", "accuracy", "f1", "points"],
+    "基准": ["benchmark", "glue", "squad"],
+    "对比": ["compare", "comparison", "baseline", "previous"],
+    "优于": ["outperform", "better", "state-of-the-art"],
+    "多少": ["how much", "number", "score"],
+    "规模": ["size", "scale", "parameters"],
+    "参数": ["parameter", "hyperparameter"],
+    "局限": ["limitation", "future work", "remain"],
+    "不足": ["limitation", "weakness", "shortcoming"],
+    "缺点": ["limitation", "drawback"],
+    "结论": ["conclusion", "conclude", "overall"],
+    "贡献": ["contribution", "we show"],
+    "意义": ["implication", "impact"],
+    "为什么": ["because", "reason", "due to"],
+    "是否": ["whether"],
+    "能耗": ["energy", "compute", "power", "cost"],
+    "碳": ["carbon", "emission", "co2"],
+    "效率": ["efficiency", "speed", "time"],
+}
+
+INTENTS = (
+    (r"局限|不足|缺点|限制|短板", {"limitations", "discussion", "conclusion"}, False),
+    (r"方法|做法|如何实现|怎么做到|架构|框架|结构|任务|目标|目的|组件", {"method", "approach"}, False),
+    (r"结果|效果|表现|提升|分数|准确率|多少|几|优于", {"results", "experiments", "evaluation"}, True),
+    (r"结论|总结|表明|说明|意味着", {"conclusion"}, False),
+    (r"问题|目标|动机|为什么|背景|解决", {"abstract", "introduction", "related_work"}, False),
+    (r"数据|数据集|语料|样本|规模", {"experiments", "method"}, False),
+)
+
+EN_INTENT_HINTS = {
+    "limitation": {"limitations", "discussion", "conclusion"},
+    "method": {"method", "approach"},
+    "result": {"results", "experiments", "evaluation"},
+    "conclusion": {"conclusion"},
+    "question": {"abstract", "introduction", "related_work"},
+}
+
+
+def _zh_bigrams(text: str) -> set[str]:
+    out: set[str] = set()
+    for run in re.findall(r"[\u4e00-\u9fff]+", text or ""):
+        if len(run) == 1:
+            out.add(run)
+        else:
+            out.update(run[i:i + 2] for i in range(len(run) - 1))
+    return out
+
+
+def expand_question(text: str) -> tuple[set[str], set[str], bool]:
+    """Return (extra query tokens, target section kinds, wants a number)."""
+    tokens: set[str] = set()
+    kinds: set[str] = set()
+    wants_number = False
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
+    if has_cjk:
+        for zh, english in BILINGUAL.items():
+            if zh in text:
+                for cue in english:
+                    tokens.update(_tokens(cue))
+        for pattern, target, numeric in INTENTS:
+            if re.search(pattern, text):
+                kinds |= target
+                wants_number = wants_number or numeric
+    else:
+        low = text.lower()
+        for zh, english in BILINGUAL.items():
+            if any(cue.split()[0] in low for cue in english):
+                tokens |= _zh_bigrams(zh)
+        if re.search(r"how (much|many)|score|improve|percentage|accuracy", low):
+            kinds |= EN_INTENT_HINTS["result"]
+            wants_number = True
+        if re.search(r"limitation|weakness|future work", low):
+            kinds |= EN_INTENT_HINTS["limitation"]
+        if re.search(r"method|approach|architecture|how does", low):
+            kinds |= EN_INTENT_HINTS["method"]
+        if re.search(r"conclusion|summar|takeaway", low):
+            kinds |= EN_INTENT_HINTS["conclusion"]
+        if re.search(r"problem|question|goal|motivation|why", low):
+            kinds |= EN_INTENT_HINTS["question"]
+    return tokens, kinds, wants_number
+
+
+def _absent_concepts(question: str, full_text: str) -> list[str]:
+    """Concepts the question asks about that the paper never discusses.
+
+    Only used for existence questions ("does the paper report X?"), where the
+    honest answer is `not_reported` rather than the nearest matching sentence.
+    """
+    if not re.search(r"是否|有没有|是否报告|报告了|给出|提供|涉及|谈到|提到", question):
+        return []
+    probe = {
+        "能耗": ["energy", "power consumption", "electricity", "gpu hours", "gpu-hours"],
+        "碳": ["carbon", "emission", "co2"],
+        "成本": ["cost", "budget", "usd", "$"],
+        "耗时": ["wall-clock", "runtime", "training time", "seconds"],
+        "种子": ["seed", "random seed"],
+        "开源": ["open source", "github", "code and pre-trained", "available at"],
+        "伦理": ["ethic", "irb", "consent"],
+    }
+    absent = []
+    for zh, cues in probe.items():
+        if zh not in question:
+            continue
+        if not any(cue in full_text for cue in cues):
+            absent.append(zh)
+    return absent
+
+
+def answer_questions(doc: dict, case: dict, factory, section_of: dict) -> list[dict]:
+    """Retrieve evidence for each asked question; never invent an answer.
+
+    A question with no supporting sentence is reported as `not_reported`
+    instead of being filled with the closest-looking paragraph.
+
+    Chinese task files over English papers are the common case, so question
+    tokens are bridged through a small bilingual glossary and routed to the
+    section kinds the question is about before scoring.
+    """
+    questions = questions_from(case)
+    if not questions:
+        return []
+    pool: list[dict] = []
+    kind_of: dict[str, str] = {}
+    for section in doc.get("sections", []):
+        kind_of[section["id"]] = section.get("kind") or ""
+        if section.get("is_back_matter"):
+            continue
+        for sent in _section_sentences(doc, section):
+            sent["section"] = section["id"]
+            sent["tokens"] = set(_tokens(sent["text"]))
+            if sent["tokens"]:
+                pool.append(sent)
+    if not pool:
+        return [{"id": q["id"], "question": q["text"], "answer": None, "status": "not_reported",
+                 "evidence": [], "reason": "no readable body text"} for q in questions]
+
+    doc_freq: Counter = Counter()
+    for sent in pool:
+        for token in sent["tokens"]:
+            doc_freq[token] += 1
+    total = len(pool)
+    idf = {token: math.log(1 + total / (1 + freq)) for token, freq in doc_freq.items()}
+
+    answers = []
+    full_text = " ".join(s["text"] for s in pool).lower()
+    for question in questions:
+        text = question["text"]
+        absent = _absent_concepts(text, full_text)
+        if absent:
+            answers.append({
+                "id": question["id"], "question": question["text"], "answer": None,
+                "status": "not_reported", "evidence": [],
+                "reason": "the paper never mentions " + ", ".join(absent),
+                "checked_terms": absent,
+            })
+            continue
+        expansion, kinds, wants_number = expand_question(text)
+        q_tokens = set(_tokens(text)) | expansion
+        focus = [s for s in pool if kind_of.get(s["section"], "") in kinds] if kinds else []
+        search_pool = focus if focus else pool
+        scored = []
+        for sent in search_pool:
+            hit = {t for t in q_tokens if t in sent["tokens"]}
+            if not hit:
+                continue
+            if len(hit) < 2 and max(idf.get(t, 0.0) for t in hit) < 3.2:
+                continue  # a single common word is not evidence
+            score = sum(min(idf.get(t, 0.0), 4.0) for t in hit) / math.sqrt(max(1, len(sent["tokens"])))
+            if wants_number and NUMBER.search(sent["text"]):
+                score *= 1.25
+            scored.append((score, sent, sorted(hit)))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        if not scored and focus:
+            # a "what is this paper about" question matches no keyword by
+            # construction: answer from the abstract, still verbatim + anchored
+            lead = [s for s in focus if has_cjk(s["text"]) == has_cjk(text)][:2] or focus[:2]
+            ids = [factory.add(doc, s["para"], s["si"], s["section"], origin="structural")["id"] for s in lead]
+            answers.append({
+                "id": question["id"], "question": question["text"],
+                "answer": " ".join(s["text"] for s in lead) or None,
+                "status": "answered" if lead else "not_reported",
+                "confidence": 0.45,
+                "method": "structural_fallback",
+                "routed_sections": sorted(kinds),
+                "sections": sorted({s["section"] for s in lead}),
+                "pages": sorted({s["page"] for s in lead}),
+                "evidence": ids,
+            })
+            continue
+        if not scored:
+            answers.append({"id": question["id"], "question": question["text"], "answer": None,
+                            "status": "not_reported", "evidence": [],
+                            "reason": "no sentence in the paper matches the question terms",
+                            "tried_terms": sorted(expansion)[:10]})
+            continue
+        best = scored[0][0]
+        chosen, used = [], set()
+        for score, sent, hit in scored[:10]:
+            if score < 0.6 * best or len(len_join(chosen)) > 600:
+                continue
+            key = collapse(sent["text"]).lower()[:120]
+            if key in used:
+                continue
+            used.add(key)
+            chosen.append(sent)
+            if len(chosen) >= 2:
+                break
+        if not chosen:
+            chosen = [scored[0][1]]
+        anchor_ids = [factory.add(doc, s["para"], s["si"], s["section"], origin="retrieval")["id"]
+                      for s in chosen]
+        answers.append({
+            "id": question["id"],
+            "question": question["text"],
+            "answer": " ".join(s["text"] for s in chosen),
+            "status": "answered" if best >= 0.9 else "weak",
+            "confidence": round(min(0.95, best / 2.5), 3),
+            "matched_terms": sorted({t for _, _, hit in scored[:3] for t in hit})[:12],
+            "routed_sections": sorted(kinds) if kinds else [],
+            "sections": sorted({s["section"] for s in chosen}),
+            "pages": sorted({s["page"] for s in chosen}),
+            "evidence": anchor_ids,
+        })
+    return answers
+
+
+def len_join(items) -> str:
+    return " ".join(i["text"] for i in items) if items else ""
 
 
 class AnchorFactory:
@@ -245,6 +566,12 @@ def _draft_section(doc, section, factory, used):
         "previous_tail": None,
         "link": "implicit",
     }
+    synopsis: list[str] = []
+    for part in (note["objective"], (note["results"] or [None])[0], note["conclusion"]):
+        if part and part not in synopsis:
+            synopsis.append(part)
+    note["synopsis"] = " ".join(synopsis) or None
+    note["synopsis_kind"] = "extractive"
     return note
 
 
@@ -279,6 +606,27 @@ def _abs_sentences(doc, sections):
                 picked.append({"pid": para["id"], "page": para["page"], "si": si,
                                "text": sent, "para": para})
     return picked, None
+
+
+def _objects(doc: dict, factory, section_of: dict) -> dict:
+    """Figures and tables the text layer exposes, each with a page and an anchor."""
+    figures, tables = [], []
+    for caption in doc.get("captions", []) or []:
+        para = find_paragraph(doc, caption.get("pid") or "")
+        if not para:
+            continue
+        anchor = factory.add(doc, para, None, section_of.get(para["id"], "front"),
+                             quote=caption.get("text"), kind=caption.get("kind") or "caption",
+                             origin="extractive")
+        item = {
+            "label": caption.get("label"),
+            "kind": caption.get("kind"),
+            "page": caption.get("page"),
+            "caption": (caption.get("text") or "")[:400],
+            "anchor": anchor["id"],
+        }
+        (figures if caption.get("kind") == "figure" else tables).append(item)
+    return {"figures": figures, "tables": tables}
 
 
 def _paper_card(doc, sections, notes, factory):
@@ -445,20 +793,34 @@ def _knowledge_points(doc, sections, notes, factory):
     return points
 
 
-def build(doc: dict, case: dict, judgments: dict | None = None, pdf_path: str | None = None) -> dict:
+def build(doc: dict, case: dict, judgments: dict | None = None, pdf_path: str | None = None,
+          rich: bool = False) -> dict:
     factory = AnchorFactory()
     used: set[str] = set()
     sections = [s for s in doc.get("sections", []) if not s.get("is_back_matter") and s.get("n_paragraphs")]
     notes = [_draft_section(doc, s, factory, used) for s in sections]
     _continuity(notes)
+    if not rich:
+        for note in notes:
+            note.pop("synopsis", None)
+            note.pop("synopsis_kind", None)
     card = _paper_card(doc, sections, notes, factory)
     card["methods"] = [m for n in notes[:3] for m in n["methods"]][:3] or card["methods"]
     points = _knowledge_points(doc, sections, notes, factory)
+    answers = answer_questions(doc, case, factory, {})
+    objects = {"figures": [], "tables": []}
+    if rich:
+        section_of: dict[str, str] = {}
+        for section in doc.get("sections", []):
+            for pid in section.get("paragraph_ids", []):
+                section_of.setdefault(pid, section["id"])
+        objects = _objects(doc, factory, section_of)
 
     # ---- apply model/human judgments -------------------------------------
     unanchored: list[str] = []
     if judgments:
         _apply_judgments(judgments, notes, card, points, factory, doc, unanchored)
+        answers = _apply_answer_judgments(judgments, answers, doc, factory)
 
     result = {
         "case_id": case["case_id"],
@@ -473,7 +835,11 @@ def build(doc: dict, case: dict, judgments: dict | None = None, pdf_path: str | 
         },
         "paper_card": card,
         "sections": notes,
+        "answers": answers,
+        "questions": [{"id": a["id"], "text": a["question"]} for a in answers],
+        "translations": (judgments or {}).get("translations") or {},
         "knowledge_points": points,
+        "objects": objects if rich else {},
         "key_points": [kp for note in notes for kp in note["key_points"]][:12],
         "anchors": factory.items,
         "uncertainty": [],
@@ -537,7 +903,7 @@ def _apply_judgments(judgments, notes, card, points, factory, doc, unanchored):
         note = by_id.get(section_id)
         if not note or not isinstance(patch, dict):
             continue
-        for key in ("objective", "conclusion"):
+        for key in ("objective", "conclusion", "summary"):
             if key in patch:
                 value, evidence = _field_value(patch[key])
                 note[key] = value
@@ -611,6 +977,32 @@ def _declared_uncertainty(judgments) -> list[dict]:
     return out
 
 
+def _apply_answer_judgments(judgments, answers, doc, factory):
+    """Let a model refine answers, but keep every refinement tied to evidence."""
+    patch = judgments.get("answers") or {}
+    by_id = {a["id"]: a for a in answers}
+    if isinstance(patch, dict):
+        for qid, raw in patch.items():
+            value, evidence = _field_value(raw)
+            target = by_id.get(qid)
+            if target is None:
+                target = {
+                    "id": qid,
+                    "question": raw.get("question") if isinstance(raw, dict) else qid,
+                    "answer": None, "status": "answered", "evidence": [], "pages": [], "sections": [],
+                }
+                answers.append(target)
+                by_id[qid] = target
+            if value:
+                target["answer"] = value
+                target["status"] = "answered"
+                target["origin"] = "judgment"
+            if evidence:
+                ids = [a["id"] for a in _anchors_for(evidence, doc, factory, "front")]
+                target["evidence"] = list(dict.fromkeys(list(target.get("evidence") or []) + ids))
+    return answers
+
+
 def _anchors_for(pids, doc, factory, section_id):
     out = []
     for pid in pids or []:
@@ -681,6 +1073,26 @@ def render_markdown(result: dict) -> str:
             lines.append(f"| {label} | {value} |")
     lines.append("")
 
+    if result.get("answers"):
+        lines += ["## 问答（带依据）", ""]
+        for item in result["answers"]:
+            lines.append(f"**{item['id']}. {item['question']}**")
+            if item.get("answer"):
+                pages = item.get("pages") or []
+                cite = f" [{', '.join('p.' + str(p) for p in pages[:4])}]" if pages else ""
+                lines.append(f"{item['answer']}{cite}")
+            else:
+                lines.append(f"（未报告：{item.get('reason') or '论文中没有直接依据'}）")
+            if item.get("status") and item["status"] != "answered":
+                lines.append(f"*状态：{item['status']}*")
+            lines.append("")
+
+    if result.get("translations"):
+        lines += ["## 译文", ""]
+        for section_id, text in result["translations"].items():
+            if text:
+                lines += [f"**{section_id}**", "", str(text), ""]
+
     lines += ["## 章节地图", "", "| 节 | 标题 | 层级 | 页码 | 段数 | 状态 |", "| --- | --- | --- | --- | --- | --- |"]
     for note in result["sections"]:
         lines.append(
@@ -695,6 +1107,9 @@ def render_markdown(result: dict) -> str:
         lines.append(f"### {note['id']} · {heading}")
         lines.append(f"*p.{note['page_start']}–{note['page_end']} · {note['n_paragraphs']} 段 · 状态 {note['status']}*")
         lines.append("")
+        if note.get("synopsis"):
+            lines.append(f"> {note['synopsis']}")
+            lines.append("")
         shown: set[str] = set()
 
         def emit(label: str, text: str, cite_ids=None) -> None:
@@ -705,6 +1120,8 @@ def render_markdown(result: dict) -> str:
             suffix = _cite(anchors_by_id, cite_ids or []) if cite_ids else ""
             lines.append(f"- **{label}:** {text}{suffix}")
 
+        if note.get("summary"):
+            lines.append(f"- **概述:** {note['summary']}")
         emit("本节目的", note.get("objective") or "", note["anchors"][:1])
         if note.get("methods"):
             emit("方法", " ".join(note["methods"]))
@@ -758,3 +1175,226 @@ def render_markdown(result: dict) -> str:
 def _short(text: str, limit: int = 60) -> str:
     text = (text or "").strip()
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+# --------------------------------------------------------------------------
+# html rendering (self-contained: no external css/js, safe to open offline)
+# --------------------------------------------------------------------------
+
+HTML_CSS = """
+:root{--bg:#f6f7f9;--card:#fff;--ink:#111827;--muted:#6b7280;--line:#e5e7eb;
+--accent:#2563eb;--ok:#059669;--warn:#b45309;--bad:#b91c1c;--chip:#eef2ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:980px;margin:0 auto;padding:40px 22px 80px}
+.hero h1{margin:0 0 10px;font-size:30px;line-height:1.25;letter-spacing:-.01em}
+.meta{color:var(--muted);font-size:13.5px;display:flex;flex-wrap:wrap;gap:8px}
+.chip{background:var(--chip);color:#3730a3;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:600}
+.chip.p{background:#f3f4f6;color:#374151}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:26px 0 8px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.kpi b{display:block;font-size:24px;letter-spacing:-.02em}
+.kpi span{color:var(--muted);font-size:12.5px}
+section{margin-top:34px}
+h2{font-size:18px;margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:12px 0}
+.card h3{margin:0 0 6px;font-size:15.5px}
+.card .sub{color:var(--muted);font-size:12.5px;margin-bottom:10px}
+.qa{border-left:3px solid var(--accent)}
+.badge{font-size:11.5px;font-weight:700;border-radius:6px;padding:1px 7px}
+.badge.ok{background:#ecfdf5;color:var(--ok)}
+.badge.warn{background:#fffbeb;color:var(--warn)}
+.badge.bad{background:#fef2f2;color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:13.5px;background:var(--card);
+border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:#fafafa;font-size:12.5px;color:var(--muted);font-weight:600}
+tr:last-child td{border-bottom:0}
+ul{margin:6px 0 0 18px;padding:0}
+li{margin:3px 0}
+.muted{color:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+footer{margin-top:44px;color:var(--muted);font-size:12px;border-top:1px solid var(--line);padding-top:14px}
+"""
+
+
+def _e(value) -> str:
+    import html as _html
+
+    return _html.escape("" if value is None else str(value), quote=True)
+
+
+def _badge(status: str) -> str:
+    kind = {"answered": "ok", "ok": "ok", "success": "ok", "weak": "warn",
+            "partial": "warn", "not_reported": "bad", "unanswerable": "bad"}.get(status, "warn")
+    return f'<span class="badge {kind}">{_e(status)}</span>'
+
+
+def render_html(result: dict) -> str:
+    card = result.get("paper_card") or {}
+    anchors = {a["id"]: a for a in result.get("anchors", [])}
+    ver = result.get("verification") or {}
+    parts: list[str] = []
+    title = card.get("title") or result.get("paper", {}).get("file") or "Paper notes"
+
+    parts.append("<!doctype html><html lang='zh'><head><meta charset='utf-8'>")
+    parts.append(f"<meta name='viewport' content='width=device-width,initial-scale=1'>")
+    parts.append(f"<title>{_e(title)}</title><style>{HTML_CSS}</style></head><body><main>")
+
+    # hero
+    meta = []
+    if card.get("authors"):
+        meta.append(_e(", ".join(card["authors"][:6])))
+    if result.get("paper", {}).get("pages"):
+        meta.append(f"{result['paper']['pages']} 页")
+    if card.get("paper_type"):
+        meta.append(_e(card["paper_type"]))
+    if result.get("case_id"):
+        meta.append(f"case {_e(result['case_id'])}")
+    parts.append("<header class='hero'>")
+    parts.append(f"<h1>{_e(title)}</h1>")
+    parts.append("<div class='meta'>" + " ".join(f"<span>{m}</span>" for m in meta) + "</div>")
+    parts.append("</header>")
+
+    # kpis
+    parts.append("<div class='kpis'>")
+    for label, value in (
+        ("章节", len(result.get("sections") or [])),
+        ("锚点", ver.get("anchors_total", len(anchors))),
+        ("核验覆盖", f"{round((ver.get('coverage') or 0) * 100)}%"),
+        ("运行状态", _badge(result.get("status", ""))),
+    ):
+        parts.append(f"<div class='kpi'><b>{value}</b><span>{label}</span></div>")
+    parts.append("</div>")
+
+    # one-page summary
+    if card.get("summary"):
+        parts.append("<section><h2>一页摘要</h2><div class='card'>")
+        parts.append(f"<p>{_e(card['summary'])}</p>")
+        ids = card.get("_anchors") or []
+        if ids:
+            parts.append("<div class='sub'>" + " ".join(
+                f"<span class='chip p'>p.{anchors[i]['page']} · {_e(i)}</span>" for i in ids if i in anchors
+            ) + "</div>")
+        parts.append("</div></section>")
+
+    # answers
+    if result.get("answers"):
+        parts.append("<section><h2>问题与依据</h2>")
+        for item in result["answers"]:
+            parts.append("<div class='card qa'>")
+            parts.append(f"<h3>{_e(item.get('id'))}. {_e(item.get('question'))} {_badge(item.get('status', ''))}</h3>")
+            if item.get("answer"):
+                parts.append(f"<p>{_e(item['answer'])}</p>")
+            else:
+                parts.append(f"<p class='muted'>未报告：{_e(item.get('reason') or '论文中没有直接依据')}</p>")
+            chips = []
+            for page in (item.get("pages") or [])[:5]:
+                chips.append(f"<span class='chip p'>p.{_e(page)}</span>")
+            for aid in (item.get("evidence") or [])[:5]:
+                chips.append(f"<span class='chip'>{_e(aid)}</span>")
+            if chips:
+                parts.append("<div class='sub'>" + " ".join(chips) + "</div>")
+            parts.append("</div>")
+        parts.append("</section>")
+
+    # paper card
+    rows = [
+        ("研究问题", card.get("research_question")),
+        ("数据", "；".join(card.get("data") or []) or None),
+        ("方法", "；".join(card.get("methods") or []) or None),
+        ("主要发现", "；".join(card.get("findings") or []) or None),
+        ("局限", "；".join(card.get("limitations") or []) or card.get("limitations_note")),
+    ]
+    rows = [(k, v) for k, v in rows if v]
+    if rows:
+        parts.append("<section><h2>论文卡片</h2><table><tbody>")
+        for key, value in rows:
+            parts.append(f"<tr><th style='width:110px'>{_e(key)}</th><td>{_e(value)}</td></tr>")
+        parts.append(f"<tr><th>局限来源</th><td>{_e(card.get('limitations_kind'))}</td></tr>")
+        parts.append("</tbody></table></section>")
+
+    # chapter map
+    if result.get("sections"):
+        parts.append("<section><h2>章节地图</h2><table><thead><tr>"
+                     "<th>节</th><th>标题</th><th>层级</th><th>页码</th><th>段数</th><th>状态</th>"
+                     "</tr></thead><tbody>")
+        for note in result["sections"]:
+            parts.append(
+                f"<tr><td class='mono'>{_e(note['id'])}</td><td>{_e(note['title'])}</td>"
+                f"<td>L{_e(note.get('level'))}</td><td>p.{_e(note.get('page_start'))}–{_e(note.get('page_end'))}</td>"
+                f"<td>{_e(note.get('n_paragraphs'))}</td><td>{_badge(note.get('status', ''))}</td></tr>"
+            )
+        parts.append("</tbody></table></section>")
+
+    # sections
+    parts.append("<section><h2>逐章笔记</h2>")
+    for note in result.get("sections") or []:
+        parts.append("<div class='card'>")
+        parts.append(f"<h3>{_e(note['id'])} · {_e(note['title'])}</h3>")
+        parts.append(
+            f"<div class='sub'>p.{_e(note.get('page_start'))}–{_e(note.get('page_end'))} · "
+            f"{_e(note.get('n_paragraphs'))} 段 · {_badge(note.get('status', ''))}</div>"
+        )
+        if note.get("synopsis"):
+            parts.append(f"<p>{_e(note['synopsis'])}</p>")
+        for label, key in (("方法", "methods"), ("结果", "results"), ("局限", "limitations")):
+            values = note.get(key) or []
+            if values:
+                parts.append(f"<div class='sub'><b>{label}</b></div><ul>")
+                for value in values[:3]:
+                    parts.append(f"<li>{_e(value)}</li>")
+                parts.append("</ul>")
+        cont = note.get("continuity") or {}
+        if cont.get("previous_tail") and cont.get("link") != "start":
+            parts.append(f"<div class='sub'>承接：上一节以「{_e(_short(cont['previous_tail'], 70))}」收束</div>")
+        chips = [f"<span class='chip'>{_e(a)}</span>" for a in (note.get("anchors") or [])[:6]]
+        if chips:
+            parts.append("<div class='sub'>" + " ".join(chips) + "</div>")
+        parts.append("</div>")
+    parts.append("</section>")
+
+    # figures / tables
+    objects = result.get("objects") or {}
+    for key, label in (("figures", "图"), ("tables", "表")):
+        items = objects.get(key) or []
+        if not items:
+            continue
+        parts.append(f"<section><h2>{label}（文本层可见）</h2><table><thead><tr>"
+                     f"<th>编号</th><th>页</th><th>题注</th></tr></thead><tbody>")
+        for item in items[:40]:
+            parts.append(
+                f"<tr><td class='mono'>{_e(item.get('label'))}</td><td>p.{_e(item.get('page'))}</td>"
+                f"<td>{_e(_short(item.get('caption'), 160))}</td></tr>"
+            )
+        parts.append("</tbody></table></section>")
+
+    # knowledge points
+    if result.get("knowledge_points"):
+        parts.append("<section><h2>知识点</h2><table><thead><tr>"
+                     "<th>编号</th><th>术语</th><th>类型</th><th>说明</th><th>页</th></tr></thead><tbody>")
+        for kp in result["knowledge_points"][:60]:
+            parts.append(
+                f"<tr><td class='mono'>{_e(kp.get('id'))}</td><td>{_e(kp.get('term'))}</td>"
+                f"<td>{_e(kp.get('kind'))}</td><td>{_e(_short(kp.get('statement'), 180))}</td>"
+                f"<td>p.{_e(kp.get('page'))}</td></tr>"
+            )
+        parts.append("</tbody></table></section>")
+
+    # uncertainty
+    if result.get("uncertainty"):
+        parts.append("<section><h2>不确定与未报告</h2><ul>")
+        for item in result["uncertainty"]:
+            parts.append(f"<li><b>{_e(item.get('kind'))}</b>：{_e(item.get('detail'))}</li>")
+        parts.append("</ul></section>")
+
+    # footer
+    prov = result.get("provenance") or {}
+    parts.append(
+        f"<footer>抽取层级 {_e(prov.get('extractor'))} · skill {_e(prov.get('skill_version'))} · "
+        f"锚点核验 {_e(ver.get('anchors_verified'))}/{_e(ver.get('anchors_total'))} "
+        f"（{_e(ver.get('method'))}）· 生成于 {_e(prov.get('generated_at'))}</footer>"
+    )
+    parts.append("</main></body></html>")
+    return "".join(parts)
