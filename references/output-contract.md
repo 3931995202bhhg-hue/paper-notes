@@ -35,9 +35,13 @@
 | `paper` | object | 是 | `file`、`sha256`、`pages`、`front_matter` |
 | `paper_card` | object | 是 | 跨论文可比较的卡片，见字段字典 |
 | `sections` | object[] | 是 | 章节笔记，顺序 = 论文顺序 |
+| `answers` | object[] | 是 | 题目问题的答案；无问题为空数组，见 `answer_questions` 规则 |
+| `questions` | object[] | 是 | 题目问题的回显（`id` + `text`），便于核对是否答全 |
+| `translations` | object | 是 | 可按需为空：`{section_id: 译文}` |
 | `knowledge_points` | object[] | 是 | 术语/方法/指标条目 |
 | `key_points` | string[] | 是 | 全文要点（章节要点的去重汇总） |
 | `anchors` | object[] | 是 | 全部锚点，见 `anchor-spec.md` |
+| `objects` | object | 是 | `{figures: [...], tables: [...]}`，文本层可见的图表清单（编号、页、题注、锚点） |
 | `verification` | object | 是 | `anchors_total`、`anchors_verified`、`anchors_failed`、`coverage`、`method`、`failures` |
 | `uncertainty` | object[] | 是 | 未报告、无法判断、材料冲突、锚点失败、无证据精修 |
 | `provenance` | object | 是 | 抽取层级、正文字号、告警、时间、skill 版本、耗时 |
