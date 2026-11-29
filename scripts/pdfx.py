@@ -443,7 +443,23 @@ KNOWN_HEADINGS = {
 NUM_HEAD = re.compile(r"^\s*(?:第\s*)?(\d{1,2}(?:\.\d{1,2}){0,2})[\s\.、:：]+(\S.{0,90})$")
 ROMAN_HEAD = re.compile(r"^\s*([IVX]{1,5})[\s\.、]+\s*(\S.{0,90})$")
 BARE_NUM = re.compile(r"^\s*(?:\d{1,2}(?:\.\d{1,2}){0,2}|[A-Z]|[IVX]{1,5})\s*[\.、]?\s*$")
-CN_NUM = re.compile(r"^\s*[一二三四五六七八九十]{1,3}[、\.]\s*(\S.{0,60})$")
+CN_NUM = re.compile(r"^\s*([一二三四五六七八九十]{1,3})[、\.]\s*(\S.{0,60})$")
+CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_to_int(text: str) -> int:
+    if not text:
+        return 0
+    if text == "十":
+        return 10
+    if text.startswith("十"):
+        return 10 + CN_DIGITS.get(text[1:2], 0)
+    if text.endswith("十"):
+        return CN_DIGITS.get(text[:1], 0) * 10
+    if "十" in text:
+        head, _, tail = text.partition("十")
+        return CN_DIGITS.get(head, 0) * 10 + CN_DIGITS.get(tail[:1], 0)
+    return CN_DIGITS.get(text[:1], 0)
 ROMAN_VAL = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
 
 
@@ -509,7 +525,8 @@ def _heading_candidates(paragraphs: list[dict], body_size: float, start_index: i
             score += 2.0
         if roman:
             score += 1.8
-        if CN_NUM.match(text):
+        cn = CN_NUM.match(text)
+        if cn:
             score += 1.4
         big = bool(body_size) and para["size"] >= body_size * 1.06
         if big:
@@ -525,13 +542,19 @@ def _heading_candidates(paragraphs: list[dict], body_size: float, start_index: i
         number = [int(x) for x in num.group(1).split(".")] if num else None
         if roman:
             number = [ROMAN_VAL.get(roman.group(1), 0)]
+        if cn and not number:
+            level_value = _cn_to_int(cn.group(1))
+            if level_value:
+                number = [level_value]
         cands.append(
             {
                 "index": i,
                 "pid": para["id"],
                 "page": para["page"],
                 "text": text,
-                "title": (num.group(2).strip() if num else (roman.group(2).strip() if roman else text.strip(" .。:："))),
+                "title": (num.group(2).strip() if num else (
+                    roman.group(2).strip() if roman else (
+                        cn.group(2).strip() if cn else text.strip(" .。:：")))),
                 "number": number,
                 "known": known[0] if known else None,
                 "known_rank": known[1] if known else 65,
@@ -668,7 +691,7 @@ def _quantitative_sentences(paragraphs: list[dict], limit: int = 12) -> list[dic
 # captions (figures / tables)
 # --------------------------------------------------------------------------
 
-CAP_RE = re.compile(r"^\s*(fig(?:ure)?\.?\s*(\d{1,2})|表\s*(\d{1,2})|table\s*(\d{1,2})|图\s*(\d{1,2}))\s*[\.:：]?\s*(.{0,240})", re.I)
+CAP_RE = re.compile(r"^\s*(fig(?:ure)?\.?\s*(\d{1,2})\s*[:：.]|表\s*(\d{1,2})\s*[:：.]|table\s*(\d{1,2})\s*[:：.]|图\s*(\d{1,2})\s*[:：.])", re.I)
 
 
 def _captions(paragraphs: list[dict]) -> list[dict]:
@@ -687,7 +710,9 @@ def _captions(paragraphs: list[dict]) -> list[dict]:
                 "kind": kind,
                 "label": f"{kind} {num}",
                 "page": para["page"],
-                "text": collapse(para["text"])[:400],
+                # keep the original characters: collapsing/NFKC would turn
+                # ligatures such as "ﬁ" into "fi" and break verbatim anchors
+                "text": para["text"].strip()[:400],
                 "pid": para["id"],
                 "bbox": para["bbox"],
             }
@@ -701,6 +726,27 @@ def _captions(paragraphs: list[dict]) -> list[dict]:
 
 def _which(cmd: str) -> str | None:
     return shutil.which(cmd)
+
+
+def _pypdf_pages(path: str) -> list[str] | None:
+    """Pure-python fallback: works without PyMuPDF and without poppler."""
+    try:
+        from pypdf import PdfReader  # type: ignore
+    except Exception:
+        return None
+    try:
+        reader = PdfReader(path)
+        if getattr(reader, "is_encrypted", False):
+            return None
+        pages = []
+        for page in reader.pages:
+            try:
+                pages.append(page.extract_text() or "")
+            except Exception:
+                pages.append("")
+        return pages or None
+    except Exception:
+        return None
 
 
 def _pdftotext(path: str) -> list[str] | None:
@@ -882,6 +928,23 @@ def extract(path: str, max_pages: int | None = None) -> dict:
             doc = None
 
     if not pages:
+        alt = _pypdf_pages(path)
+        if alt:
+            tier = "pypdf"
+            for i, page_text in enumerate(alt, start=1):
+                paras = []
+                for j, chunk in enumerate([c.strip() for c in re.split(r"\n\s*\n", page_text) if c.strip()]):
+                    paras.append({
+                        "id": f"p{i}_{j + 1}", "page": i, "text": collapse(chunk),
+                        "bbox": None, "size": 0.0, "bold": False, "n_lines": chunk.count("\n") + 1,
+                    })
+                pages.append({
+                    "page": i, "width": 0.0, "height": 0.0, "layout": "unknown",
+                    "n_lines": page_text.count("\n") + 1, "n_images": 0,
+                    "paragraphs": paras, "text": "\n\n".join(p["text"] for p in paras),
+                })
+
+    if not pages:
         alt = _pdftotext(path)
         if alt:
             tier = "pdftotext"
@@ -961,6 +1024,12 @@ def extract(path: str, max_pages: int | None = None) -> dict:
 
     dropped = _drop_running_furniture(pages)
     joined_fragments = _merge_continuations(pages)
+
+    # page text must reflect the final paragraphs: furniture removal and
+    # fragment merging mutate them after the page was built, and every anchor
+    # is verified against this text.
+    for page in pages:
+        page["text"] = "\n\n".join(p["text"] for p in page["paragraphs"])
 
     all_paras = [p for page in pages for p in page["paragraphs"]]
     if not all_paras:
