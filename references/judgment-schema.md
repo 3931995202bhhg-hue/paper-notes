@@ -24,6 +24,12 @@
   "knowledge_points": [
     {"term": "MLM", "statement": "…", "evidence": ["p4_6"], "kind": "method", "aliases": ["Masked LM"]}
   ],
+  "answers": {
+    "Q1": {"text": "…", "evidence": ["p1_9", "p1_11"]}
+  },
+  "translations": {
+    "S01": "摘要的中文译文……"
+  },
   "uncertainty": [
     "论文未报告预训练总能耗的测量方式",
     {"kind": "stated_gap", "detail": "未给出随机种子"}
@@ -40,6 +46,8 @@
 | `sections.Sxx.objective` | string 或 `{text,evidence}` | 覆盖抽取结果 |
 | `sections.Sxx.key_points/methods/results/limitations` | 数组，元素同上 | **整体替换**，不是追加 |
 | `knowledge_points[]` | 对象数组 | 追加/补全；同 `canonical` 不重复合并 |
+| `answers` | `{Q1: {text, evidence}}` | 覆盖脚本给出的答案措辞；Q 编号见 `result.json.questions` |
+| `translations` | `{S01: "译文"}` | 逐节译文，按章节 id 索引 |
 | `uncertainty[]` | string 或 `{kind,detail}` | 追加到最终 `uncertainty` |
 
 ## 硬规则
