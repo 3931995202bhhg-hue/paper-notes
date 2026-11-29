@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""notes -- the entry point of the 文献总结与结构化笔记 skill.
+"""notes -- the entry point of the 閺傚洨灏為幀鑽ょ波娑撳海绮ㄩ弸鍕缁楁棁顔?skill.
 
     python scripts/notes.py run --case-dir /input --out /app/output
     python scripts/notes.py run --case-dir /input --out /app/output --judgments judgments.json
@@ -65,8 +65,54 @@ def _write_kp_csv(path: str, points: list[dict]) -> None:
             ])
 
 
+def _write_views(result: dict, out_dir: str, rich: bool = False) -> None:
+    with open(os.path.join(out_dir, "notes.md"), "w", encoding="utf-8") as fh:
+        fh.write(result.get("notes_markdown") or "")
+    if not rich:
+        return
+    try:
+        html = compose.render_html(result)
+    except Exception:  # never let presentation break the deliverable
+        html = "<!doctype html><meta charset='utf-8'><pre>HTML rendering failed; see notes.md</pre>"
+    with open(os.path.join(out_dir, "notes.html"), "w", encoding="utf-8") as fh:
+        fh.write(html)
+
+
+def brief(case_dir: str, per_section: int = 3, max_sections: int = 60) -> str:
+    """Compact evidence pack for one model pass: cheap to read, enough to refine."""
+    case = contract_mod.load(case_dir)
+    if not case["papers"]:
+        return "no PDF found in the case directory"
+    doc = pdfx.extract(case["papers"][0]["path"])
+    out: list[str] = []
+    fm = doc.get("front_matter") or {}
+    out.append(f"paper: {fm.get('title') or doc.get('file')} | pages {len(doc.get('pages', []))} | tier {doc.get('tier')}")
+    out.append(f"case: {case['case_id']} | task: {','.join(case['task_kinds'])}")
+    sections = [s for s in doc.get("sections", []) if not s.get("is_back_matter") and s.get("n_paragraphs")]
+    out.append(f"sections: {len(sections)}")
+    for section in sections[:max_sections]:
+        out.append(f"\n## {section['id']} {section['title']} (p.{section['page_start']}-{section['page_end']}, "
+                   f"{section['n_paragraphs']} paras, kind={section.get('kind')})")
+        picked = 0
+        for sent in compose._section_sentences(doc, section):
+            if len(sent["text"]) < 25:
+                continue
+            out.append(f"- [{sent['pid']} p.{sent['page']}] {sent['text'][:320]}")
+            picked += 1
+            if picked >= per_section:
+                break
+    questions = compose.questions_from(case)
+    if questions:
+        out.append(f"\nquestions: {len(questions)}")
+        for question in questions:
+            out.append(f"- {question['id']}: {question['text']}")
+    out.append("\n写 judgments.json 时用上面的 [pid] 作为 evidence；"
+               "没有证据的句子会被标成 unanchored。")
+    return "\n".join(out)
+
+
 def run(case_dir: str, out_dir: str, judgments_path: str | None = None,
-        max_pages: int | None = None, do_verify: bool = True) -> dict:
+        max_pages: int | None = None, do_verify: bool = True, rich: bool = False) -> dict:
     t0 = time.time()
     os.makedirs(out_dir, exist_ok=True)
     log: list[str] = []
@@ -81,9 +127,13 @@ def run(case_dir: str, out_dir: str, judgments_path: str | None = None,
 
     judgments = None
     if judgments_path and os.path.isfile(judgments_path):
-        with open(judgments_path, "r", encoding="utf-8") as fh:
-            judgments = json.load(fh)
-        say(f"judgments loaded: {judgments_path}")
+        try:
+            with open(judgments_path, "r", encoding="utf-8-sig") as fh:
+                judgments = json.load(fh)
+            say(f"judgments loaded: {judgments_path}")
+        except Exception as exc:
+            judgments = None
+            say(f"judgments ignored ({type(exc).__name__}: {exc}); continuing with the baseline")
     elif judgments_path:
         say(f"judgments path given but missing: {judgments_path}")
 
@@ -102,11 +152,10 @@ def run(case_dir: str, out_dir: str, judgments_path: str | None = None,
             "provenance": {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "skill_version": SKILL_VERSION},
             "change_log": case["notes"],
         }
-        result["notes_markdown"] = f"# 无法解析输入\n\n{result['reason']}\n"
+        result["notes_markdown"] = f"# 閺冪姵纭剁憴锝嗙€芥潏鎾冲弳\n\n{result['reason']}\n"
         contract_mod.apply_contract(result, case["contract"]["fields"])
         _write_json(os.path.join(out_dir, "result.json"), result)
-        with open(os.path.join(out_dir, "notes.md"), "w", encoding="utf-8") as fh:
-            fh.write(result["notes_markdown"])
+        _write_views(result, out_dir, rich)
         say("no paper: wrote an unanswerable result")
         return result
 
@@ -116,7 +165,7 @@ def run(case_dir: str, out_dir: str, judgments_path: str | None = None,
     say(f"extract tier={doc.get('tier')} pages={len(doc.get('pages', []))} "
         f"sections={len(doc.get('sections', []))} status={doc.get('status')}")
 
-    result = compose.build(doc, case, judgments=judgments, pdf_path=pdf_path)
+    result = compose.build(doc, case, judgments=judgments, pdf_path=pdf_path, rich=rich)
 
     if do_verify:
         summary = anchor_mod.verify(result["anchors"], doc, pdf_path)
@@ -148,14 +197,14 @@ def run(case_dir: str, out_dir: str, judgments_path: str | None = None,
 
     # ---- artifacts -------------------------------------------------------
     _write_json(os.path.join(out_dir, "result.json"), result)
-    with open(os.path.join(out_dir, "notes.md"), "w", encoding="utf-8") as fh:
-        fh.write(result["notes_markdown"])
+    _write_views(result, out_dir, rich)
     _write_json(os.path.join(out_dir, "paper_card.json"), result["paper_card"])
     _write_anchors_jsonl(os.path.join(out_dir, "anchors.jsonl"), result["anchors"])
     _write_kp_csv(os.path.join(out_dir, "knowledge_points.csv"), result["knowledge_points"])
 
     artifacts = []
-    for name in ("result.json", "notes.md", "paper_card.json", "anchors.jsonl", "knowledge_points.csv"):
+    for name in ("result.json", "notes.md", "notes.html", "paper_card.json",
+                 "anchors.jsonl", "knowledge_points.csv"):
         path = os.path.join(out_dir, name)
         if os.path.isfile(path):
             artifacts.append({"path": name, "bytes": os.path.getsize(path), "sha256": _sha256(path)})
@@ -205,6 +254,7 @@ def main(argv: list[str]) -> int:
     p_run.add_argument("--judgments", default=None)
     p_run.add_argument("--max-pages", type=int, default=None)
     p_run.add_argument("--no-verify", action="store_true")
+    p_run.add_argument("--rich", action="store_true", help="also emit objects, synopsis and notes.html")
 
     p_ext = sub.add_parser("extract", help="only dump the layout-aware extraction")
     p_ext.add_argument("--pdf", required=True)
@@ -214,10 +264,15 @@ def main(argv: list[str]) -> int:
     p_ver = sub.add_parser("verify", help="re-verify anchors of an existing result")
     p_ver.add_argument("--out", default="/app/output")
 
+    p_brief = sub.add_parser("brief", help="print a compact evidence pack for one model pass")
+    p_brief.add_argument("--case-dir", default="/input")
+    p_brief.add_argument("--per-section", type=int, default=3)
+    p_brief.add_argument("--max-sections", type=int, default=60)
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "run":
-            result = run(args.case_dir, args.out, args.judgments, args.max_pages, not args.no_verify)
+            result = run(args.case_dir, args.out, args.judgments, args.max_pages, not args.no_verify, args.rich)
             print(json.dumps({
                 "status": result["status"],
                 "case_id": result["case_id"],
@@ -236,6 +291,9 @@ def main(argv: list[str]) -> int:
         if args.cmd == "verify":
             print(json.dumps(verify_only(args.out), ensure_ascii=False))
             return 0
+        if args.cmd == "brief":
+            print(brief(args.case_dir, args.per_section, args.max_sections))
+            return 0
     except SystemExit:
         raise
     except Exception as exc:  # keep a machine-readable failure
@@ -247,3 +305,5 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
+
+
