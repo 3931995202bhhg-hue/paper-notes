@@ -98,9 +98,18 @@ def check(out_dir: str) -> tuple[list[str], list[str]]:
         else:
             warnings.append(f"contract fields unresolved: {', '.join(contract['missing'])}")
 
-    for name in ("notes.md", "paper_card.json", "anchors.jsonl", "knowledge_points.csv", "manifest.json"):
+    for name in ("notes.md", "notes.html", "paper_card.json", "anchors.jsonl", "knowledge_points.csv", "manifest.json"):
         if not os.path.isfile(os.path.join(out_dir, name)):
             warnings.append(f"optional artifact missing: {name}")
+
+    for answer in result.get("answers") or []:
+        if not answer.get("question"):
+            errors.append("answer without a question")
+        if not answer.get("answer") and not answer.get("status"):
+            errors.append(f"answer {answer.get('id')} has neither content nor status")
+        for aid in answer.get("evidence") or []:
+            if aid not in anchor_ids:
+                errors.append(f"answer {answer.get('id')} cites missing anchor {aid}")
 
     return errors, warnings
 
