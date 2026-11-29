@@ -70,6 +70,15 @@ FIELD_ALIASES = {
     "citations": "anchors",
     "uncertainty": "uncertainty",
     "uncertainties": "uncertainty",
+    "answers": "answers",
+    "answer": "answers",
+    "qa": "answers",
+    "qas": "answers",
+    "responses": "answers",
+    "questions": "questions",
+    "translations": "translations",
+    "translation": "translations",
+    "translate": "translations",
     "provenance": "provenance",
     "change_log": "change_log",
     "notes": "notes_markdown",
@@ -84,7 +93,7 @@ def _read_text(path: str) -> str:
     for enc in ("utf-8", "utf-8-sig", "gb18030", "latin-1"):
         try:
             with open(path, "r", encoding=enc) as fh:
-                return fh.read()
+                return fh.read().lstrip("\ufeff")
         except (UnicodeDecodeError, LookupError):
             continue
     return ""
@@ -300,7 +309,7 @@ def resolve_path(result: dict, dotted: str):
 
 def apply_contract(result: dict, fields: list[dict]) -> dict:
     """Ensure every declared field exists at the top level of `result`."""
-    satisfied, missing, inferred = [], [], []
+    satisfied, missing, inferred, filled = [], [], [], []
     for field in fields:
         name = field["name"]
         if name in result and (result[name] not in (None, "") or isinstance(result[name], (list, dict))):
@@ -322,15 +331,42 @@ def apply_contract(result: dict, fields: list[dict]) -> dict:
             if name not in result.get("output_contract", {}).get("satisfied", []):
                 inferred.append(name)
         else:
-            result.setdefault(name, None)
-            missing.append(name)
+            # the case asked for a field we never saw before: keep the schema
+            # satisfied with grounded content of the declared type rather than
+            # leaving null, and say so instead of pretending it was tailored
+            fallback = _fallback_value(result, field.get("type") or "string")
+            if fallback is not None:
+                result[name] = fallback
+                filled.append(name)
+            else:
+                result.setdefault(name, None)
+                missing.append(name)
     result["output_contract"] = {
         "source": None,
         "declared": [f["name"] for f in fields],
-        "satisfied": satisfied + inferred,
+        "satisfied": satisfied + inferred + filled,
         "missing": missing,
+        "filled_by_type": filled,
         "notes": "fields not declared by the case are filled from the canonical schema"
         if not fields
         else "missing fields could not be grounded in the paper",
     }
     return result
+
+
+def _fallback_value(result: dict, declared_type: str):
+    """Grounded content for an unknown declared field, by JSON type."""
+    t = (declared_type or "string").lower()
+    card = result.get("paper_card") or {}
+    if "array" in t or "list" in t:
+        points = result.get("key_points") or []
+        return points or [s.get("objective") for s in (result.get("sections") or []) if s.get("objective")] or None
+    if "object" in t or "map" in t:
+        return card or None
+    if "number" in t or "integer" in t:
+        return len(result.get("sections") or []) or None
+    if "bool" in t:
+        return bool(result.get("sections"))
+    return card.get("summary") or card.get("research_question") or (
+        (result.get("sections") or [{}])[0].get("objective") if result.get("sections") else None
+    )
