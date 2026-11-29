@@ -7,16 +7,16 @@
 
 ## 一页摘要
 
-We introduce a new language representation model called BERT, which stands for Bidirectional Encoder Representations from Transformers. Unlike recent language representation models (Peters et al., 2018a; Radford et al., 2018), BERT is designed to pretrain deep bidirectional representations from unlabeled text by jointly conditioning on both left and right context in all layers. As a result, the pre-trained BERT model can be ﬁnetuned with just one additional output layer to create state-of-the-art models for a wide range of tasks, such as question answering and language inference, without substantial taskspeciﬁc architecture modiﬁcations. [p.1, p.1, p.1, p.1, p.1, p.9]
+We introduce a new language representation model called BERT, which stands for Bidirectional Encoder Representations from Transformers. Unlike recent language representation models (Peters et al., 2018a; Radford et al., 2018), BERT is designed to pretrain deep bidirectional representations from unlabeled text by jointly conditioning on both left and right context in all layers. As a result, the pre-trained BERT model can be ﬁnetuned with just one additional output layer to create state-of-the-art models for a wide range of tasks, such as question answering and language inference, without substantial taskspeciﬁc architecture modiﬁcations. [p.1, p.1, p.1]
 
 ## 论文卡片
 
 | 字段 | 内容 |
 | --- | --- |
-| 研究问题 | 能否用统一的双向 Transformer 预训练目标，替代任务特定的架构改造，并在多类 NLP 任务上同时取得最好结果？ |
+| 研究问题 | We introduce a new language representation model called BERT, which stands for Bidirectional Encoder Representations from Transformers. |
 | 方法 | As a result, the pre-trained BERT model can be ﬁnetuned with just one additional output layer to create state-of-the-art models for a wide range of tasks, such as question answering and language inference, without substantial taskspeciﬁc architecture modiﬁcations.; The feature-based approach, such as ELMo (Peters et al., 2018a), uses task-speciﬁc architectures that include the pre-trained representations as additional features.; The two approaches share the same objective function during pre-training, where they use unidirectional language models to learn general language representations. |
 | 主要发现 | As a result, the pre-trained BERT model can be ﬁnetuned with just one additional output layer to create state-of-the-art models for a wide range of tasks, such as question answering and language inference, without substantial taskspeciﬁc architecture modiﬁcations.; It obtains new state-of-the-art results on eleven natural language processing tasks, including pushing the GLUE score to 80.5% (7.7% point absolute improvement), MultiNLI accuracy to 86.7% (4.6% absolute improvement), SQuAD v1.1 question answering Test F1 to 93.2 (1.5 point absolute improvement) and SQuAD v2.0 Test F1 to 83.1 (5.1 point absolute improvement). |
-| 局限 | 论文自身未设局限章节；从方法条件看，结论依赖大规模无标注语料与充足算力，小数据场景未报告。 |
+| 局限 | paper states no explicit limitation in the sections read |
 
 ## 章节地图
 
@@ -85,9 +85,8 @@ We introduce a new language representation model called BERT, which stands for B
 | A0010 | p.2 | S02 | BERT is the ﬁrst ﬁnetuning based representation model that achieves s… |
 | A0011 | p.2 | S02 | • BERT advances the state of the art for eleven |
 | A0012 | p.2 | S03 | There is a long history of pre-training general language representati… |
-| A0076 | p.9 | S18 | All of the BERT results presented so far have used the ﬁne-tuning app… |
 
 ## 核验
 
-- 锚点总数 13，通过 13，失败 0，覆盖率 1.0
+- 锚点总数 12，通过 12，失败 0，覆盖率 1.0
 - 核验方式: bbox_clip+page_text+native_search
