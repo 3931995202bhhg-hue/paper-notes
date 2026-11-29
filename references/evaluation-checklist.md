@@ -23,6 +23,8 @@
 | `coverage` 与 `verified/total` 自洽 | `selftest.py` |
 | `status=success` 时不存在失败锚点 | `selftest.py` |
 | 契约字段已登记 | `selftest.py` |
+| 锚点全部可回链（含图注） | `selftest.py` + `anchors.verify` |
+| `notes.html` 与 `notes.md` 内容一致 | 人工扫一眼；两者由同一份 `result.json` 渲染 |
 
 ## 三、必须人工确认项
 
@@ -33,6 +35,7 @@
 | `limitations_kind=inferred` 的推断是否站得住 | 需要领域判断 |
 | 术语合并是否合理 | `MLM` 与 `Masked LM` 合并安全，`BERT` 与 `BERT-base` 不安全 |
 | 数字是否被误解（% vs 百分点） | 抽取保留原文，但换算可能出错 |
+| `answers[]` 是否真的回答了问题 | 检索保证"有证据"，不保证"答所问"；`weak` 与 `structural_fallback` 必须人工确认 |
 
 ## 四、本 skill 的本地验证记录
 
